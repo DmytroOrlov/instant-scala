@@ -1,30 +1,49 @@
-#! /bin/bash
+#!/bin/bash
 
 set -euo pipefail
 
-# Check if a file name is provided as an argument
-if [ $# -eq 0 ]; then
-    echo "Error: Please provide a file name as an argument."
+if [ "$#" -eq 0 ]; then
+    echo "Error: Please provide a file name as an argument." >&2
     exit 1
 fi
 
 in_file="$1"
+
+if [ ! -f "$in_file" ]; then
+    echo "Error: Scala script not found: $in_file" >&2
+    exit 1
+fi
+
+# Resolve the script directory once so build/cache paths remain correct even
+# when instant-scala is invoked with a path such as ./dir/script.scala.
 in_file_name=$(basename "$in_file")
-in_file_dir=$(dirname "$in_file")
+in_file_dir=$(cd "$(dirname "$in_file")" && pwd -P)
+source_path="$in_file_dir/$in_file_name"
+
 builddir="$in_file_dir/.scala-build"
-binary_path="$builddir/bin/$in_file_name"
+binary_dir="$builddir/bin"
+hash_dir="$builddir/hash"
+binary_path="$binary_dir/$in_file_name"
+hash_file="$hash_dir/$in_file_name"
 
-    
+hash_source() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$source_path" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$source_path" | awk '{print $1}'
+    else
+        echo "Error: neither sha256sum nor shasum is available." >&2
+        exit 1
+    fi
+}
 
-# Check whether we need to build
-hash_file="$builddir/hash/$in_file_name"
-current_hash=$(sha256sum "$in_file" | cut -f 1 -d " ")
+current_hash=$(hash_source)
 
 if [ ! -f "$hash_file" ]; then
     echo "Detected Scala script not yet built (no hash file). Building..." >&2
     needs_build=true
-elif [ ! -f "$binary_path" ]; then
-    echo "Detected Scala script not yet built (no binary). Building..." >&2
+elif [ ! -x "$binary_path" ]; then
+    echo "Detected Scala script not yet built (no executable binary). Building..." >&2
     needs_build=true
 elif [ "$(cat "$hash_file")" != "$current_hash" ]; then
     echo "Script file has changed. Rebuilding using scala-cli..." >&2
@@ -34,25 +53,60 @@ else
 fi
 
 if [ "$needs_build" = true ]; then
-    mkdir -p "$(dirname "$hash_file")"
-    echo "$current_hash" > "$hash_file"
-    # Save current working directory
-    original_dir=$(pwd)
-    
-    # Change to the directory of the input file
-    cd "$in_file_dir"
-    
-    # Run the scala-cli command
-    scala-cli --power package --native-image "$in_file_name" -f -o "$binary_path"
-    
-    # Return to the original directory
-    cd "$original_dir"
+    mkdir -p "$binary_dir" "$hash_dir"
+
+    # Build into a temporary binary. The currently known-good binary and hash
+    # remain untouched until scala-cli succeeds.
+    tmp_binary=$(mktemp "$binary_dir/.${in_file_name}.tmp.XXXXXX")
+    rm -f "$tmp_binary"
+    tmp_hash=""
+
+    cleanup() {
+        rm -f "$tmp_binary"
+        if [ -n "${tmp_hash:-}" ]; then
+            rm -f "$tmp_hash"
+        fi
+    }
+    trap cleanup EXIT HUP INT TERM
+
+    (
+        cd "$in_file_dir"
+        scala-cli --power package --native-image "$in_file_name" -f -o "$tmp_binary"
+    )
+
+    if [ ! -x "$tmp_binary" ]; then
+        echo "Error: scala-cli completed but did not produce an executable binary: $tmp_binary" >&2
+        exit 1
+    fi
+
+    # If the source changed while the (potentially long) native build was
+    # running, do not bless that build with a hash captured before the build.
+    built_from_hash="$current_hash"
+    current_hash=$(hash_source)
+    if [ "$current_hash" != "$built_from_hash" ]; then
+        echo "Error: Scala script changed while native-image was building; refusing to cache an ambiguous build. Run again." >&2
+        exit 1
+    fi
+
+    # Commit in the safe order:
+    #   1. install the successfully built binary
+    #   2. publish the matching hash
+    #
+    # If anything fails before step 2, the old hash remains and the next run
+    # rebuilds instead of silently executing a stale binary.
+    mv -f "$tmp_binary" "$binary_path"
+
+    tmp_hash=$(mktemp "$hash_dir/.${in_file_name}.tmp.XXXXXX")
+    printf '%s\n' "$current_hash" > "$tmp_hash"
+    mv -f "$tmp_hash" "$hash_file"
+    tmp_hash=""
+
+    trap - EXIT HUP INT TERM
 fi
 
-# Execute the binary with the rest of the arguments
 if [ -x "$binary_path" ]; then
-    "$binary_path" "${@:2}"
+    exec "$binary_path" "${@:2}"
 else
-    echo "Error: Binary not found or not executable: $binary_path"
+    echo "Error: Binary not found or not executable: $binary_path" >&2
     exit 1
 fi
