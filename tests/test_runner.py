@@ -24,13 +24,13 @@ case ${MODE:-} in
     directory) mkdir "$7"; exit 0 ;;
     empty) touch "$7"; chmod +x "$7"; exit 0 ;;
     symlink) ln -s /bin/echo "$7"; exit 0 ;;
-    change) echo changed > "${CHANGE:-$4}" ;;
+    change) echo changed > "$4" ;;
     delete) rm "$4" ;;
     pause) while [[ ! -e $ROOT/go ]]; do sleep 0.02; done ;;
 esac
 {
     echo '#!/bin/bash'
-    printf 'echo %q\n' "$(head -1 "$4")"
+    printf 'echo %q\n' "$(head -1 "${MARKER_FILE:-$4}")"
     cat <<'APP'
 if [[ ${CHECK_ARGS:-} ]]; then
     pwd -P
@@ -152,35 +152,23 @@ class RunnerTests(unittest.TestCase):
         self.invoke(self.source, status=1)
         self.assertEqual(len(self.builds()), 3)
 
-    def test_inputs(self):
-        helper = self.project / "helper file.scala"
+    def test_external_changes_require_a_new_key(self):
+        helper = self.project / "Helper.scala"
+        self.source.write_text('//> using file "Helper.scala"\n')
+        self.env["MARKER_FILE"] = str(helper)
         helper.write_text("one")
-        resources = self.project / "data"
-        resources.mkdir()
-        jar = self.project / "test.jar"
-        jar.write_bytes(b"\0a")
-        self.source.write_text('A\n//> using file "helper file.scala"\n//> using resourceDir data\n//> using jar test.jar')
-        self.invoke(self.source)
-        self.invoke(self.source)
+        self.assertEqual(self.invoke(self.source), "one\n")
         helper.write_text("two")
-        self.invoke(self.source)
-        jar.write_bytes(b"\0b")
-        self.invoke(self.source)
-        (resources / "a").write_text("a")
-        self.invoke(self.source)
-        (resources / "a").rename(resources / "b")
-        self.invoke(self.source)
-        (resources / "b").unlink()
-        self.invoke(self.source)
-        self.assertEqual(len(self.builds()), 5)
-        helper.write_text("three")
-        self.invoke(self.source, MODE="change", CHANGE=str(helper), status=1)
-        helper.unlink()
-        self.invoke(self.source, status=1)
+        self.assertEqual(self.invoke(self.source), "one\n")
+        self.assertEqual(self.invoke(self.source, INSTANT_SCALA_CACHE_KEY="v2"), "two\n")
+        self.assertEqual(self.invoke(self.source), "one\n")
+        self.assertEqual(len(self.builds()), 2)
 
     def test_profile(self):
-        for key in ["", "compiler-2", "compiler-2", ""]:
-            self.invoke(self.source, INSTANT_SCALA_CACHE_KEY=key)
+        self.env["INSTANT_SCALA_CACHE_KEY"] = "compiler-2"
+        for marker in ["A", "B", "B", "A"]:
+            self.source.write_text(marker)
+            self.assertEqual(self.invoke(self.source), marker + "\n")
         self.assertEqual(len(self.builds()), 2)
 
     def start_build(self, mode="pause"):

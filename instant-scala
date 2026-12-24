@@ -33,48 +33,14 @@ digest() {
     printf '%s' "$output"
 }
 
-# Track direct local inputs. Keep their names relative to the script so
-# invoking it through a different path still selects the same build.
-directive='//>[[:blank:]]*using[[:blank:]]+(files?|jars?|resourceDirs?)[[:blank:]]+'
-local_inputs() {
-    local line path prefix="^[[:blank:]]*$directive"
-    local token='^[[:space:]]*("([^"]+)"|([^[:space:]"]+))'
-    while IFS= read -r line || [[ -n $line ]]; do
-        [[ $line =~ $prefix ]] || continue
-        line=${line:${#BASH_REMATCH[0]}}
-        while [[ $line =~ $token ]]; do
-            path=${BASH_REMATCH[2]:-${BASH_REMATCH[3]}}
-            line=${line:${#BASH_REMATCH[0]}}
-            [[ $path != //* ]] || break
-            [[ $path == /* ]] || path=./$path
-            find -L "$path" \( -name .scala-build -o -name .bsp \) -prune \
-                -o -type f -print0 || return 1
-        done
-    done < "./$name"
-}
-
 build_key() {
-    local main path profile=${INSTANT_SCALA_CACHE_KEY:-}
-    if [[ ! $(<"$source_path") =~ $directive ]]; then
-        if [[ -z $profile ]]; then
-            digest < "$source_path"
-        else
-            main=$(digest < "$source_path") || return 1
-            printf '%s\0%s' "$main" "$profile" | digest
-        fi
-        return
+    local main profile=${INSTANT_SCALA_CACHE_KEY:-}
+    if [[ -z $profile ]]; then
+        digest < "$source_path"
+    else
+        main=$(digest < "$source_path") || return 1
+        printf '%s\0%s' "$main" "$profile" | digest
     fi
-
-    # This runs in a command substitution, leaving the caller's cwd intact.
-    cd -P -- "$dir" || return 1
-    main=$(digest < "./$name") || return 1
-    {
-        printf '%s\0%s\0' "$main" "$profile"
-        local_inputs | LC_ALL=C sort -z | while IFS= read -r -d '' path; do
-            printf '%s\0' "$path"
-            digest < "$path" || exit 1
-        done
-    } | digest
 }
 
 is_program() {
@@ -111,7 +77,7 @@ build() {
     (( status == 0 )) || return "$status"
     is_program "$tmp/program" || die 'Scala CLI did not produce a nonempty executable file.'
     after=$(build_key)
-    [[ $key == "$after" ]] || die 'Inputs changed during the build. Run again.'
+    [[ $key == "$after" ]] || die 'Script changed during the build. Run again.'
 
     # Both files are in the same version directory. Publish in one rename.
     check_destination
