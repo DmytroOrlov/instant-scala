@@ -2,111 +2,154 @@
 
 set -euo pipefail
 
-if [ "$#" -eq 0 ]; then
-    echo "Error: Please provide a file name as an argument." >&2
+die() {
+    printf 'instant-scala: %s\n' "$1" >&2
     exit 1
+}
+
+[[ $# -gt 0 ]] || die 'usage: instant-scala FILE [ARG ...]'
+source_path=$1
+shift
+[[ $source_path == /* ]] || source_path=$PWD/$source_path
+[[ -f $source_path && -r $source_path ]] || die "Cannot read script: $source_path"
+name=${source_path##*/}
+dir=${source_path%/*}/
+cache=${dir}.scala-build/instant-scala
+
+if command -v sha256sum >/dev/null; then
+    sha=(sha256sum)
+elif command -v shasum >/dev/null; then
+    sha=(shasum -a 256)
+else
+    die 'Neither sha256sum nor shasum is available.'
 fi
 
-in_file="$1"
+# Hash stdin so the filename cannot affect the digest format.
+digest() {
+    local output
+    output=$("${sha[@]}") || return 1
+    output=${output%% *}
+    [[ $output =~ ^[0-9a-f]{64}$ ]] || die 'Invalid SHA-256 output.'
+    printf '%s' "$output"
+}
 
-if [ ! -f "$in_file" ]; then
-    echo "Error: Scala script not found: $in_file" >&2
-    exit 1
-fi
+# Track direct local inputs. Keep their names relative to the script so
+# invoking it through a different path still selects the same build.
+directive='//>[[:blank:]]*using[[:blank:]]+(files?|jars?|resourceDirs?)[[:blank:]]+'
+local_inputs() {
+    local line path prefix="^[[:blank:]]*$directive"
+    local token='^[[:space:]]*("([^"]+)"|([^[:space:]"]+))'
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line =~ $prefix ]] || continue
+        line=${line:${#BASH_REMATCH[0]}}
+        while [[ $line =~ $token ]]; do
+            path=${BASH_REMATCH[2]:-${BASH_REMATCH[3]}}
+            line=${line:${#BASH_REMATCH[0]}}
+            [[ $path != //* ]] || break
+            [[ $path == /* ]] || path=./$path
+            find -L "$path" \( -name .scala-build -o -name .bsp \) -prune \
+                -o -type f -print0 || return 1
+        done
+    done < "./$name"
+}
 
-# Resolve the script directory once so build/cache paths remain correct even
-# when instant-scala is invoked with a path such as ./dir/script.scala.
-in_file_name=$(basename "$in_file")
-in_file_dir=$(cd "$(dirname "$in_file")" && pwd -P)
-source_path="$in_file_dir/$in_file_name"
+build_key() {
+    local main path profile=${INSTANT_SCALA_CACHE_KEY:-}
+    if [[ ! $(<"$source_path") =~ $directive ]]; then
+        if [[ -z $profile ]]; then
+            digest < "$source_path"
+        else
+            main=$(digest < "$source_path") || return 1
+            printf '%s\0%s' "$main" "$profile" | digest
+        fi
+        return
+    fi
 
-builddir="$in_file_dir/.scala-build"
-binary_dir="$builddir/bin"
-hash_dir="$builddir/hash"
-binary_path="$binary_dir/$in_file_name"
-hash_file="$hash_dir/$in_file_name"
+    # This runs in a command substitution, leaving the caller's cwd intact.
+    cd -P -- "$dir" || return 1
+    main=$(digest < "./$name") || return 1
+    {
+        printf '%s\0%s\0' "$main" "$profile"
+        local_inputs | LC_ALL=C sort -z | while IFS= read -r -d '' path; do
+            printf '%s\0' "$path"
+            digest < "$path" || exit 1
+        done
+    } | digest
+}
 
-hash_source() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$source_path" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$source_path" | awk '{print $1}'
-    else
-        echo "Error: neither sha256sum nor shasum is available." >&2
-        exit 1
+is_program() {
+    [[ -f $1 && -s $1 && -x $1 && ! -L $1 ]]
+}
+
+# mv would treat a directory (or a link to one) as a container.
+check_destination() {
+    [[ ! -L $program && ( ! -e $program || -f $program ) ]] || die "Invalid cache entry: $program"
+}
+
+cleanup() {
+    if [[ -n $compiler ]]; then
+        kill -TERM "$compiler" 2>/dev/null || :
+        wait "$compiler" || :
+    fi
+    if [[ -n $tmp ]]; then
+        rm -rf -- "$tmp"
     fi
 }
 
-current_hash=$(hash_source)
-
-if [ ! -f "$hash_file" ]; then
-    echo "Detected Scala script not yet built (no hash file). Building..." >&2
-    needs_build=true
-elif [ ! -x "$binary_path" ]; then
-    echo "Detected Scala script not yet built (no executable binary). Building..." >&2
-    needs_build=true
-elif [ "$(cat "$hash_file")" != "$current_hash" ]; then
-    echo "Script file has changed. Rebuilding using scala-cli..." >&2
-    needs_build=true
-else
-    needs_build=false
-fi
-
-if [ "$needs_build" = true ]; then
-    mkdir -p "$binary_dir" "$hash_dir"
-
-    # Build into a temporary binary. The currently known-good binary and hash
-    # remain untouched until scala-cli succeeds.
-    tmp_binary=$(mktemp "$binary_dir/.${in_file_name}.tmp.XXXXXX")
-    rm -f "$tmp_binary"
-    tmp_hash=""
-
-    cleanup() {
-        rm -f "$tmp_binary"
-        if [ -n "${tmp_hash:-}" ]; then
-            rm -f "$tmp_hash"
-        fi
-    }
-    trap cleanup EXIT HUP INT TERM
-
+build() {
+    local after status=0
+    printf 'Building %s with scala-cli...\n' "$name" >&2
+    mkdir -p "${program%/*}"
+    tmp=$(cd -P -- "${program%/*}" && mktemp -d "$PWD/.build.XXXXXXXX")
     (
-        cd "$in_file_dir"
-        scala-cli --power package --native-image "$in_file_name" -f -o "$tmp_binary"
-    )
+        cd -P -- "$dir"
+        exec scala-cli --power package --native-image "./$name" -f -o "$tmp/program"
+    ) 9>&- </dev/null >&2 &
+    compiler=$!
+    wait "$compiler" || status=$?
+    compiler=
+    (( status == 0 )) || return "$status"
+    is_program "$tmp/program" || die 'Scala CLI did not produce a nonempty executable file.'
+    after=$(build_key)
+    [[ $key == "$after" ]] || die 'Inputs changed during the build. Run again.'
 
-    if [ ! -x "$tmp_binary" ]; then
-        echo "Error: scala-cli completed but did not produce an executable binary: $tmp_binary" >&2
-        exit 1
+    # Both files are in the same version directory. Publish in one rename.
+    check_destination
+    mv -f "$tmp/program" "$program"
+    cleanup
+    tmp=
+}
+
+# Serialize builds sharing a Scala CLI workspace. Close fd 9 before exec.
+build_on_miss() {
+    if command -v flock >/dev/null; then
+        flock 9
+    elif command -v lockf >/dev/null; then
+        lockf 9
+    else
+        die 'Building requires flock or lockf with file descriptor support.'
     fi
-
-    # If the source changed while the (potentially long) native build was
-    # running, do not bless that build with a hash captured before the build.
-    built_from_hash="$current_hash"
-    current_hash=$(hash_source)
-    if [ "$current_hash" != "$built_from_hash" ]; then
-        echo "Error: Scala script changed while native-image was building; refusing to cache an ambiguous build. Run again." >&2
-        exit 1
+    select_program
+    if ! is_program "$program"; then
+        check_destination
+        build
     fi
+}
 
-    # Commit in the safe order:
-    #   1. install the successfully built binary
-    #   2. publish the matching hash
-    #
-    # If anything fails before step 2, the old hash remains and the next run
-    # rebuilds instead of silently executing a stale binary.
-    mv -f "$tmp_binary" "$binary_path"
+select_program() {
+    key=$(build_key)
+    program=$cache/$name/$key/program
+}
 
-    tmp_hash=$(mktemp "$hash_dir/.${in_file_name}.tmp.XXXXXX")
-    printf '%s\n' "$current_hash" > "$tmp_hash"
-    mv -f "$tmp_hash" "$hash_file"
-    tmp_hash=""
-
-    trap - EXIT HUP INT TERM
+select_program
+if ! is_program "$program"; then
+    tmp=
+    compiler=
+    trap cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mkdir -p "$cache"
+    build_on_miss 9>>"$cache/.lock"
 fi
-
-if [ -x "$binary_path" ]; then
-    exec "$binary_path" "${@:2}"
-else
-    echo "Error: Binary not found or not executable: $binary_path" >&2
-    exit 1
-fi
+exec "$program" "$@"
